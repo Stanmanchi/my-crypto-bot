@@ -10,7 +10,7 @@ st.caption("Trend + Pullback Strategy • Auto-Stops at Profit Target")
 
 # --- SIDEBAR: API & MODE SETTINGS ---
 st.sidebar.header("🔌 Exchange Connection")
-mode = st.sidebar.radio("Trading Mode", ["Simulation (No API Needed)", "Binance Demo Account"])
+mode = st.sidebar.radio("Trading Mode", ["Simulation (Live Market Feed)", "Binance Demo Account"])
 api_key = st.sidebar.text_input("Binance Demo API Key", type="password")
 api_secret = st.sidebar.text_input("Binance Demo Secret Key", type="password")
 
@@ -18,7 +18,7 @@ api_secret = st.sidebar.text_input("Binance Demo Secret Key", type="password")
 st.subheader("1. Set Your Trade Instructions")
 col1, col2 = st.columns(2)
 with col1:
-    symbol = st.selectbox("Coin Pair", ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"])
+    symbol = st.selectbox("Coin Pair", ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
     trade_amount = st.number_input("Trade Amount (USDT)", min_value=10.0, value=100.0, step=10.0)
 with col2:
     profit_target = st.number_input("Session Profit Target (USDT)", min_value=1.0, value=15.0, step=1.0)
@@ -72,9 +72,10 @@ def get_exchange():
             "secret": api_secret,
             "enableRateLimit": True,
         })
-        exchange.set_sandbox_mode(True)  # Connects strictly to Binance Demo/Testnet
+        exchange.set_sandbox_mode(True)
         return exchange
-    return ccxt.binance({"enableRateLimit": True})
+    # Uses Kraken for live public market feed (works globally with zero geo-blocks)
+    return ccxt.kraken({"enableRateLimit": True})
 
 def check_market(exchange, pair):
     bars = exchange.fetch_ohlcv(pair, timeframe="5m", limit=210)
