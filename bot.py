@@ -4,6 +4,7 @@ import threading
 import ccxt
 import pandas as pd
 import telebot
+from telebot import types
 from flask import Flask
 
 # --- AUTO-CLEAN ENVIRONMENT VARIABLES ---
@@ -28,6 +29,19 @@ state = {
 }
 
 bot = telebot.TeleBot(BOT_TOKEN) if BOT_TOKEN else None
+
+# --- CLICKABLE BUTTON MENU ---
+def main_menu():
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    markup.add(
+        types.KeyboardButton("▶️ Run Bot"),
+        types.KeyboardButton("⏹️ Stop Bot"),
+        types.KeyboardButton("📊 Status"),
+        types.KeyboardButton("⚙️ Set Amount & Target"),
+        types.KeyboardButton("🪙 Switch Coin"),
+        types.KeyboardButton("🔄 Reset Session"),
+    )
+    return markup
 
 def get_exchange():
     if BINANCE_KEY and BINANCE_SECRET:
@@ -58,7 +72,7 @@ def get_indicators(exchange, pair):
 def send_msg(text):
     if bot and state["chat_id"]:
         try:
-            bot.send_message(state["chat_id"], text, parse_mode="Markdown")
+            bot.send_message(state["chat_id"], text, parse_mode="Markdown", reply_markup=main_menu())
         except Exception as e:
             print("Telegram send error:", e)
 
@@ -129,35 +143,21 @@ if bot:
     @bot.message_handler(commands=["start", "help"])
     def cmd_help(message):
         state["chat_id"] = message.chat.id
-        bot.reply_to(
-            message,
-            "🤖 *24/7 Crypto Trading Bot Ready!*\n\n"
-            "*Commands:*\n"
-            "▶️ `/run 100 15 10` — Trade $100, stop at +$15 profit or -$10 loss\n"
-            "🪙 `/pair ETH/USDT` — Change coin pair\n"
-            "📊 `/status` — View live price, RSI, and session profit\n"
-            "⏹️ `/stop` — Stop the bot immediately\n"
-            "🔄 `/reset` — Reset session profit to $0.00",
+        bot.send_message(
+            message.chat.id,
+            "🤖 *24/7 Crypto Trading Bot Ready!*\n"
+            "Tap any button below to control your bot:",
             parse_mode="Markdown",
+            reply_markup=main_menu(),
         )
 
-    @bot.message_handler(commands=["run"])
-    def cmd_run(message):
+    @bot.message_handler(func=lambda m: m.text == "▶️ Run Bot")
+    def btn_run(message):
         state["chat_id"] = message.chat.id
-        parts = message.text.split()
-        if len(parts) >= 4:
-            try:
-                state["amount"] = float(parts[1])
-                state["profit_target"] = float(parts[2])
-                state["max_loss"] = float(parts[3])
-            except ValueError:
-                bot.reply_to(message, "⚠️ Use numbers like: `/run 100 15 10`", parse_mode="Markdown")
-                return
-
         state["running"] = True
         mode_label = "Binance Demo" if (BINANCE_KEY and BINANCE_SECRET) else "Simulation Mode"
-        bot.reply_to(
-            message,
+        bot.send_message(
+            message.chat.id,
             f"🟢 *Bot Started 24/7!* ({mode_label})\n"
             f"Pair: `{state['symbol']}`\n"
             f"Trade Amount: `${state['amount']}`\n"
@@ -165,66 +165,73 @@ if bot:
             f"Max Loss: `-${state['max_loss']}`\n\n"
             f"You can lock your phone now. I will message you on every trade!",
             parse_mode="Markdown",
+            reply_markup=main_menu(),
         )
 
-    @bot.message_handler(commands=["stop"])
-    def cmd_stop(message):
+    @bot.message_handler(func=lambda m: m.text == "⏹️ Stop Bot")
+    def btn_stop(message):
         state["running"] = False
-        bot.reply_to(message, "🔴 *Bot Stopped.*", parse_mode="Markdown")
+        bot.send_message(message.chat.id, "🔴 *Bot Stopped.*", parse_mode="Markdown", reply_markup=main_menu())
 
-    @bot.message_handler(commands=["reset"])
-    def cmd_reset(message):
+    @bot.message_handler(func=lambda m: m.text == "🔄 Reset Session")
+    def btn_reset(message):
         state["running"] = False
         state["session_pnl"] = 0.0
         state["in_position"] = False
-        bot.reply_to(message, "🔄 *Session Reset to $0.00.*", parse_mode="Markdown")
+        bot.send_message(message.chat.id, "🔄 *Session Reset to $0.00.*", parse_mode="Markdown", reply_markup=main_menu())
 
-    @bot.message_handler(commands=["pair"])
-    def cmd_pair(message):
-        parts = message.text.split()
-        if len(parts) == 2:
-            state["symbol"] = parts[1].upper()
-            bot.reply_to(message, f"✅ Coin pair set to `{state['symbol']}`", parse_mode="Markdown")
-        else:
-            bot.reply_to(message, "⚠️ Example: `/pair ETH/USDT`", parse_mode="Markdown")
-
-    @bot.message_handler(commands=["status"])
-    def cmd_status(message):
+    @bot.message_handler(func=lambda m: m.text == "📊 Status")
+    def btn_status(message):
         state["chat_id"] = message.chat.id
         try:
             ex = get_exchange()
             price, ema200, rsi, _ = get_indicators(ex, state["symbol"])
             status_icon = "🟢 RUNNING" if state["running"] else "🔴 STOPPED"
-            bot.reply_to(
-                message,
+            bot.send_message(
+                message.chat.id,
                 f"📊 *Bot Status:* {status_icon}\n"
                 f"Pair: `{state['symbol']}` (`${price:,.2f}`)\n"
                 f"200 EMA: `${ema200:,.2f}` | RSI: `{rsi:.1f}`\n"
-                f"Open Trade: `{'YES' if state['in_position'] else 'NONE'}`\n"
-                f"Session Profit: `${state['session_pnl']:+.2f}` (Target: `+${state['profit_target']}`)",
+                f"Amount: `${state['amount']}` | Target: `+${state['profit_target']}`\n"
+                f"Session Profit: `${state['session_pnl']:+.2f}`",
                 parse_mode="Markdown",
+                reply_markup=main_menu(),
             )
         except Exception as e:
-            bot.reply_to(message, f"Error checking market: {e}")
+            bot.send_message(message.chat.id, f"Error checking market: {e}", reply_markup=main_menu())
 
-def run_telegram():
-    if not bot:
-        print("ERROR: TELEGRAM_TOKEN is missing!")
-        return
-    while True:
-        try:
-            print("Starting Telegram bot polling...")
-            bot.infinity_polling(timeout=30, long_polling_timeout=30)
-        except Exception as e:
-            print("Telegram polling error, retrying in 5s:", e)
-            time.sleep(5)
+    @bot.message_handler(func=lambda m: m.text == "🪙 Switch Coin")
+    def btn_coin(message):
+        inline = types.InlineKeyboardMarkup(row_width=3)
+        inline.add(
+            types.InlineKeyboardButton("BTC/USDT", callback_data="coin_BTC/USDT"),
+            types.InlineKeyboardButton("ETH/USDT", callback_data="coin_ETH/USDT"),
+            types.InlineKeyboardButton("SOL/USDT", callback_data="coin_SOL/USDT"),
+        )
+        bot.send_message(message.chat.id, "Select a coin pair:", reply_markup=inline)
 
-@app.route("/")
-def home():
-    return "24/7 Trading Bot is Alive!"
+    @bot.message_handler(func=lambda m: m.text == "⚙️ Set Amount & Target")
+    def btn_preset(message):
+        inline = types.InlineKeyboardMarkup(row_width=1)
+        inline.add(
+            types.InlineKeyboardButton("💵 $50 Trade | +$5 Target | -$5 Max Loss", callback_data="set_50_5_5"),
+            types.InlineKeyboardButton("💵 $100 Trade | +$15 Target | -$10 Max Loss", callback_data="set_100_15_10"),
+            types.InlineKeyboardButton("💵 $250 Trade | +$30 Target | -$20 Max Loss", callback_data="set_250_30_20"),
+            types.InlineKeyboardButton("💵 $500 Trade | +$50 Target | -$35 Max Loss", callback_data="set_500_50_35"),
+        )
+        bot.send_message(message.chat.id, "Tap a preset (or type `/run amount target loss`):", parse_mode="Markdown", reply_markup=inline)
 
-if __name__ == "__main__":
-    threading.Thread(target=trading_loop, daemon=True).start()
-    threading.Thread(target=run_telegram, daemon=True).start()
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    @bot.callback_query_handler(func=lambda call: True)
+    def handle_callbacks(call):
+        if call.data.startswith("coin_"):
+            state["symbol"] = call.data.split("_")[1]
+            bot.answer_callback_query(call.id, f"Coin set to {state['symbol']}")
+            bot.send_message(call.message.chat.id, f"✅ Coin pair updated to `{state['symbol']}`", parse_mode="Markdown", reply_markup=main_menu())
+        elif call.data.startswith("set_"):
+            _, amt, tgt, loss = call.data.split("_")
+            state["amount"] = float(amt)
+            state["profit_target"] = float(tgt)
+            state["max_loss"] = float(loss)
+            bot.answer_callback_query(call.id, "Settings updated!")
+            bot.send_message(
+                call.message.chat.id,
