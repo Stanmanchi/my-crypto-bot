@@ -1,90 +1,50 @@
-import streamlit as st
+import os
+import time
+import threading
 import ccxt
 import pandas as pd
-import time
+import telebot
+from flask import Flask
 
-# --- PAGE SETUP ---
-st.set_page_config(page_title="My Crypto Trading Bot", page_icon="📈", layout="centered")
-st.title("📈 Smart Crypto Trading Bot")
-st.caption("Trend + Pullback Strategy • Auto-Stops at Profit Target")
+# --- AUTO-CLEAN ENVIRONMENT VARIABLES ---
+BOT_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+BINANCE_KEY = os.environ.get("BINANCE_API_KEY", "").strip()
+BINANCE_SECRET = os.environ.get("BINANCE_API_SECRET", "").strip()
 
-# --- SIDEBAR: API & MODE SETTINGS ---
-st.sidebar.header("🔌 Exchange Connection")
-mode = st.sidebar.radio("Trading Mode", ["Simulation (Live Market Feed)", "Binance Demo Account"])
-api_key = st.sidebar.text_input("Binance Demo API Key", type="password")
-api_secret = st.sidebar.text_input("Binance Demo Secret Key", type="password")
+app = Flask(__name__)
 
-# --- MAIN CONTROLS ---
-st.subheader("1. Set Your Trade Instructions")
-col1, col2 = st.columns(2)
-with col1:
-    symbol = st.selectbox("Coin Pair", ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
-    trade_amount = st.number_input("Trade Amount (USDT)", min_value=10.0, value=100.0, step=10.0)
-with col2:
-    profit_target = st.number_input("Session Profit Target (USDT)", min_value=1.0, value=15.0, step=1.0)
-    max_loss = st.number_input("Max Session Loss (USDT)", min_value=1.0, value=10.0, step=1.0)
+# --- BOT MEMORY & DEFAULT SETTINGS ---
+state = {
+    "running": False,
+    "chat_id": None,
+    "symbol": "BTC/USDT",
+    "amount": 100.0,
+    "profit_target": 15.0,
+    "max_loss": 10.0,
+    "session_pnl": 0.0,
+    "in_position": False,
+    "side": None,
+    "entry_price": 0.0,
+}
 
-# --- SESSION STATE (BOT MEMORY) ---
-if "running" not in st.session_state:
-    st.session_state.running = False
-if "session_pnl" not in st.session_state:
-    st.session_state.session_pnl = 0.0
-if "in_position" not in st.session_state:
-    st.session_state.in_position = False
-if "entry_price" not in st.session_state:
-    st.session_state.entry_price = 0.0
-if "logs" not in st.session_state:
-    st.session_state.logs = []
+bot = telebot.TeleBot(BOT_TOKEN) if BOT_TOKEN else None
 
-def add_log(msg):
-    timestamp = time.strftime("%H:%M:%S")
-    st.session_state.logs.insert(0, f"[{timestamp}] {msg}")
-
-# --- START / STOP BUTTONS ---
-btn1, btn2, btn3 = st.columns(3)
-with btn1:
-    if st.button("▶️ Run Bot", use_container_width=True, type="primary"):
-        st.session_state.running = True
-        add_log(f"Bot started! Amount: ${trade_amount} | Target: +${profit_target}")
-with btn2:
-    if st.button("⏹️ Stop Bot", use_container_width=True):
-        st.session_state.running = False
-        add_log("Bot stopped manually.")
-with btn3:
-    if st.button("🔄 Reset Session", use_container_width=True):
-        st.session_state.running = False
-        st.session_state.session_pnl = 0.0
-        st.session_state.in_position = False
-        st.session_state.logs = []
-
-# --- LIVE METRICS DASHBOARD ---
-st.divider()
-m1, m2, m3 = st.columns(3)
-m1.metric("Status", "🟢 RUNNING" if st.session_state.running else "🔴 STOPPED")
-m2.metric("Session Profit", f"${st.session_state.session_pnl:.2f}", delta=f"Target: ${profit_target}")
-m3.metric("Open Trade", "YES" if st.session_state.in_position else "NONE")
-
-# --- MARKET DATA & STRATEGY ENGINE ---
 def get_exchange():
-    if mode == "Binance Demo Account" and api_key and api_secret:
-        exchange = ccxt.binance({
-            "apiKey": api_key,
-            "secret": api_secret,
+    if BINANCE_KEY and BINANCE_SECRET:
+        ex = ccxt.binance({
+            "apiKey": BINANCE_KEY,
+            "secret": BINANCE_SECRET,
             "enableRateLimit": True,
         })
-        exchange.set_sandbox_mode(True)
-        return exchange
-    # Uses Kraken for live public market feed (works globally with zero geo-blocks)
+        ex.set_sandbox_mode(True)
+        return ex
     return ccxt.kraken({"enableRateLimit": True})
 
-def check_market(exchange, pair):
+def get_indicators(exchange, pair):
     bars = exchange.fetch_ohlcv(pair, timeframe="5m", limit=210)
     df = pd.DataFrame(bars, columns=["time", "open", "high", "low", "close", "volume"])
-    
-    # Calculate 200 EMA
     df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
     
-    # Calculate 14 RSI
     delta = df["close"].diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
@@ -95,67 +55,176 @@ def check_market(exchange, pair):
     prev = df.iloc[-2]
     return latest["close"], latest["ema200"], latest["rsi"], prev["rsi"]
 
-# --- BOT EXECUTION LOOP ---
-if st.session_state.running:
-    try:
-        ex = get_exchange()
-        price, ema200, rsi, prev_rsi = check_market(ex, symbol)
-        st.info(f"Live {symbol}: **${price:,.2f}** | 200 EMA: **${ema200:,.2f}** | RSI: **{rsi:.1f}**")
+def send_msg(text):
+    if bot and state["chat_id"]:
+        try:
+            bot.send_message(state["chat_id"], text, parse_mode="Markdown")
+        except Exception as e:
+            print("Telegram send error:", e)
 
-        # 1. Manage Open Position
-        if st.session_state.in_position:
-            pct_change = (price - st.session_state.entry_price) / st.session_state.entry_price
-            unrealized_pnl = trade_amount * pct_change
-            st.write(f"Current Trade PnL: **${unrealized_pnl:+.2f}** ({pct_change*100:+.2f}%)")
+def trading_loop():
+    while True:
+        if state["running"]:
+            try:
+                ex = get_exchange()
+                price, ema200, rsi, prev_rsi = get_indicators(ex, state["symbol"])
+                mode_label = "Binance Demo" if (BINANCE_KEY and BINANCE_SECRET) else "Simulation"
 
-            # Take Profit (+3.0%) or Stop Loss (-1.5%)
-            if pct_change >= 0.03 or pct_change <= -0.015:
-                if mode == "Binance Demo Account" and api_key:
-                    qty = round(trade_amount / st.session_state.entry_price, 5)
-                    ex.create_market_sell_order(symbol, qty)
-                
-                st.session_state.session_pnl += unrealized_pnl
-                st.session_state.in_position = False
-                reason = "Take-Profit Hit" if pct_change >= 0.03 else "Stop-Loss Hit"
-                add_log(f"SOLD {symbol} at ${price:,.2f} ({reason}) | PnL: ${unrealized_pnl:+.2f}")
+                if state["in_position"]:
+                    pct = (price - state["entry_price"]) / state["entry_price"]
+                    pnl = state["amount"] * pct
 
-        # 2. Look for New Buy Signal
-        elif not st.session_state.in_position:
-            # Rule: Price above 200 EMA (Uptrend) AND RSI recovers above 35 from oversold
-            if price > ema200 and prev_rsi < 35 and rsi >= 35:
-                if mode == "Binance Demo Account" and api_key:
-                    qty = round(trade_amount / price, 5)
-                    ex.create_market_buy_order(symbol, qty)
-                
-                st.session_state.in_position = True
-                st.session_state.entry_price = price
-                add_log(f"BOUGHT {symbol} at ${price:,.2f} | Amount: ${trade_amount}")
+                    if pct >= 0.02 or pct <= -0.01:
+                        if mode_label == "Binance Demo":
+                            qty = round(state["amount"] / state["entry_price"], 5)
+                            ex.create_market_sell_order(state["symbol"], qty)
 
-        # 3. Check Session Profit Target or Max Loss
-        if st.session_state.session_pnl >= profit_target:
-            st.session_state.running = False
-            add_log(f"🎉 PROFIT TARGET REACHED (${st.session_state.session_pnl:.2f})! Bot stopped automatically.")
-            st.success("🎉 Profit Target Reached! Bot stopped automatically.")
-            st.rerun()
-        elif st.session_state.session_pnl <= -max_loss:
-            st.session_state.running = False
-            add_log(f"🛑 MAX LOSS LIMIT HIT (${st.session_state.session_pnl:.2f}). Bot stopped for safety.")
-            st.error("🛑 Max Loss Limit Reached. Bot stopped automatically.")
-            st.rerun()
+                        state["session_pnl"] += pnl
+                        state["in_position"] = False
+                        reason = "✅ Take-Profit" if pct >= 0.02 else "🔻 Stop-Loss"
+                        send_msg(
+                            f"{reason} Hit on *{state['symbol']}*\n"
+                            f"Exit Price: `${price:,.2f}`\n"
+                            f"Trade PnL: `${pnl:+.2f}`\n"
+                            f"Total Session Profit: `${state['session_pnl']:+.2f}`"
+                        )
 
-        # Refresh every 10 seconds while running
-        time.sleep(10)
-        st.rerun()
+                elif not state["in_position"]:
+                    if price > ema200 and prev_rsi < 38 and rsi >= 38:
+                        if mode_label == "Binance Demo":
+                            qty = round(state["amount"] / price, 5)
+                            ex.create_market_buy_order(state["symbol"], qty)
 
-    except Exception as e:
-        st.error(f"Connection notice: {e}")
-        time.sleep(10)
-        st.rerun()
+                        state["in_position"] = True
+                        state["side"] = "LONG"
+                        state["entry_price"] = price
+                        send_msg(
+                            f"🚀 *BUY OPENED* ({mode_label})\n"
+                            f"Pair: `{state['symbol']}`\n"
+                            f"Entry: `${price:,.2f}` | Amount: `${state['amount']}`\n"
+                            f"RSI: `{rsi:.1f}` | 200 EMA: `${ema200:,.2f}`"
+                        )
 
-# --- ACTIVITY LOG ---
-st.subheader("📋 Bot Activity Log")
-if st.session_state.logs:
-    for entry in st.session_state.logs:
-        st.text(entry)
-else:
-    st.caption("No activity yet. Set your numbers above and tap 'Run Bot'.")
+                if state["session_pnl"] >= state["profit_target"]:
+                    state["running"] = False
+                    send_msg(
+                        f"🎉 *PROFIT TARGET REACHED!*\n"
+                        f"Final Profit: `${state['session_pnl']:+.2f}`\n"
+                        f"Bot has stopped automatically."
+                    )
+                elif state["session_pnl"] <= -state["max_loss"]:
+                    state["running"] = False
+                    send_msg(
+                        f"🛑 *MAX LOSS LIMIT HIT*\n"
+                        f"Session PnL: `${state['session_pnl']:+.2f}`\n"
+                        f"Bot stopped automatically to protect capital."
+                    )
+
+            except Exception as e:
+                print("Trading loop error:", e)
+
+        time.sleep(15)
+
+if bot:
+    @bot.message_handler(commands=["start", "help"])
+    def cmd_help(message):
+        state["chat_id"] = message.chat.id
+        bot.reply_to(
+            message,
+            "🤖 *24/7 Crypto Trading Bot Ready!*\n\n"
+            "*Commands:*\n"
+            "▶️ `/run 100 15 10` — Trade $100, stop at +$15 profit or -$10 loss\n"
+            "🪙 `/pair ETH/USDT` — Change coin pair\n"
+            "📊 `/status` — View live price, RSI, and session profit\n"
+            "⏹️ `/stop` — Stop the bot immediately\n"
+            "🔄 `/reset` — Reset session profit to $0.00",
+            parse_mode="Markdown",
+        )
+
+    @bot.message_handler(commands=["run"])
+    def cmd_run(message):
+        state["chat_id"] = message.chat.id
+        parts = message.text.split()
+        if len(parts) >= 4:
+            try:
+                state["amount"] = float(parts[1])
+                state["profit_target"] = float(parts[2])
+                state["max_loss"] = float(parts[3])
+            except ValueError:
+                bot.reply_to(message, "⚠️ Use numbers like: `/run 100 15 10`", parse_mode="Markdown")
+                return
+
+        state["running"] = True
+        mode_label = "Binance Demo" if (BINANCE_KEY and BINANCE_SECRET) else "Simulation Mode"
+        bot.reply_to(
+            message,
+            f"🟢 *Bot Started 24/7!* ({mode_label})\n"
+            f"Pair: `{state['symbol']}`\n"
+            f"Trade Amount: `${state['amount']}`\n"
+            f"Profit Target: `+${state['profit_target']}`\n"
+            f"Max Loss: `-${state['max_loss']}`\n\n"
+            f"You can lock your phone now. I will message you on every trade!",
+            parse_mode="Markdown",
+        )
+
+    @bot.message_handler(commands=["stop"])
+    def cmd_stop(message):
+        state["running"] = False
+        bot.reply_to(message, "🔴 *Bot Stopped.*", parse_mode="Markdown")
+
+    @bot.message_handler(commands=["reset"])
+    def cmd_reset(message):
+        state["running"] = False
+        state["session_pnl"] = 0.0
+        state["in_position"] = False
+        bot.reply_to(message, "🔄 *Session Reset to $0.00.*", parse_mode="Markdown")
+
+    @bot.message_handler(commands=["pair"])
+    def cmd_pair(message):
+        parts = message.text.split()
+        if len(parts) == 2:
+            state["symbol"] = parts[1].upper()
+            bot.reply_to(message, f"✅ Coin pair set to `{state['symbol']}`", parse_mode="Markdown")
+        else:
+            bot.reply_to(message, "⚠️ Example: `/pair ETH/USDT`", parse_mode="Markdown")
+
+    @bot.message_handler(commands=["status"])
+    def cmd_status(message):
+        state["chat_id"] = message.chat.id
+        try:
+            ex = get_exchange()
+            price, ema200, rsi, _ = get_indicators(ex, state["symbol"])
+            status_icon = "🟢 RUNNING" if state["running"] else "🔴 STOPPED"
+            bot.reply_to(
+                message,
+                f"📊 *Bot Status:* {status_icon}\n"
+                f"Pair: `{state['symbol']}` (`${price:,.2f}`)\n"
+                f"200 EMA: `${ema200:,.2f}` | RSI: `{rsi:.1f}`\n"
+                f"Open Trade: `{'YES' if state['in_position'] else 'NONE'}`\n"
+                f"Session Profit: `${state['session_pnl']:+.2f}` (Target: `+${state['profit_target']}`)",
+                parse_mode="Markdown",
+            )
+        except Exception as e:
+            bot.reply_to(message, f"Error checking market: {e}")
+
+def run_telegram():
+    if not bot:
+        print("ERROR: TELEGRAM_TOKEN is missing!")
+        return
+    while True:
+        try:
+            print("Starting Telegram bot polling...")
+            bot.infinity_polling(timeout=30, long_polling_timeout=30)
+        except Exception as e:
+            print("Telegram polling error, retrying in 5s:", e)
+            time.sleep(5)
+
+@app.route("/")
+def home():
+    return "24/7 Trading Bot is Alive!"
+
+if __name__ == "__main__":
+    threading.Thread(target=trading_loop, daemon=True).start()
+    threading.Thread(target=run_telegram, daemon=True).start()
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
